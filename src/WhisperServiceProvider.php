@@ -33,6 +33,7 @@ class WhisperServiceProvider extends ServiceProvider
         ) {
             PlatformCore::registerModule([
                 'key'        => 'whisper',
+                'maturity'   => 'sandbox',
                 'title'      => 'Whisper',
                 'group'      => 'content',
                 'routing'    => config('whisper.routing'),
