@@ -20,6 +20,7 @@ class WhisperUploadController extends Controller
     {
         $request->validate([
             'audio' => 'required|file|max:512000', // 500 MB
+            'multichannel' => 'nullable|boolean',
         ]);
 
         $user = Auth::user();
@@ -41,6 +42,7 @@ class WhisperUploadController extends Controller
                 'team_id' => $team->id,
                 'created_by_user_id' => $user->id,
                 'source' => 'upload',
+                'multichannel' => $request->boolean('multichannel'),
             ], $tmpPath);
 
             return response()->json([

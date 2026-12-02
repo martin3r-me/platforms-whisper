@@ -12,6 +12,12 @@
         mediaRecorder: null,
         chunks: [],
         stream: null,
+        micStream: null,
+        displayStream: null,
+        mixCtx: null,
+        stereo: false,
+        withSystemAudio: localStorage.getItem('whisper.systemAudio') === '1',
+        canSystemAudio: !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia && (window.AudioContext || window.webkitAudioContext)),
         audioCtx: null,
         analyser: null,
         levels: Array(32).fill(0),
@@ -32,24 +38,74 @@
                 }
             });
         },
+        toggleSystemAudio() {
+            localStorage.setItem('whisper.systemAudio', this.withSystemAudio ? '1' : '0');
+        },
+        cleanupStreams() {
+            [this.micStream, this.displayStream].forEach(s => s?.getTracks().forEach(t => t.stop()));
+            this.mixCtx?.close().catch(() => {});
+            this.micStream = null; this.displayStream = null; this.stream = null; this.mixCtx = null;
+        },
         async start() {
             if (this.state !== 'idle') return;
             this.error = null;
+            this.stereo = false;
+            if (this.withSystemAudio && this.canSystemAudio) {
+                try {
+                    this.displayStream = await navigator.mediaDevices.getDisplayMedia({
+                        video: { frameRate: 1 },
+                        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+                        systemAudio: 'include',
+                        selfBrowserSurface: 'exclude',
+                    });
+                } catch (e) {
+                    this.error = 'Bildschirm-/Tab-Freigabe abgebrochen oder verweigert: ' + e.message;
+                    return;
+                }
+                // Die Videospur wird nie aufgenommen.
+                this.displayStream.getVideoTracks().forEach(t => t.stop());
+                if (this.displayStream.getAudioTracks().length === 0) {
+                    this.cleanupStreams();
+                    this.error = 'Die Freigabe enthält keinen Ton. Bitte einen Tab oder Bildschirm mit der Option Audio teilen (nur Chrome/Edge).';
+                    return;
+                }
+            }
             try {
-                this.stream = await navigator.mediaDevices.getUserMedia({
+                this.micStream = await navigator.mediaDevices.getUserMedia({
                     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
                 });
             } catch (e) {
+                this.cleanupStreams();
                 this.error = 'Kein Zugriff aufs Mikrofon: ' + e.message;
                 return;
             }
+            if (this.displayStream) {
+                // Mikro = linker Kanal (Sprecher A), PC-Sound = rechter Kanal (Sprecher B)
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                this.mixCtx = new Ctx();
+                const merger = this.mixCtx.createChannelMerger(2);
+                this.mixCtx.createMediaStreamSource(this.micStream).connect(merger, 0, 0);
+                this.mixCtx.createMediaStreamSource(this.displayStream).connect(merger, 0, 1);
+                const dest = this.mixCtx.createMediaStreamDestination();
+                dest.channelCount = 2;
+                merger.connect(dest);
+                this.stream = dest.stream;
+                this.stereo = true;
+                this.displayStream.getAudioTracks()[0].addEventListener('ended', () => {
+                    if (this.state === 'recording' || this.state === 'paused') {
+                        this.error = 'Die Freigabe wurde beendet — die Aufnahme läuft nur mit dem Mikrofon weiter.';
+                    }
+                });
+            } else {
+                this.stream = this.micStream;
+            }
             this.chunks = [];
             const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(m => MediaRecorder.isTypeSupported(m)) || '';
-            const opts = { audioBitsPerSecond: 24000 };
+            const opts = { audioBitsPerSecond: this.stereo ? 48000 : 24000 };
             if (mime) opts.mimeType = mime;
             this.mediaRecorder = new MediaRecorder(this.stream, opts);
             this.mediaRecorder.addEventListener('dataavailable', (e) => { if (e.data && e.data.size > 0) this.chunks.push(e.data); });
-            this.mediaRecorder.addEventListener('stop', () => this.upload());
+            this.mediaRecorder.addEventListener('stop', () => { this.cleanupStreams(); this.upload(); });
             // 1-Sekunden-Timeslice: regelmäßige Daten, damit auch lange Aufnahmen sauber enden.
             this.mediaRecorder.start(1000);
             this.meter();
@@ -94,12 +150,12 @@
             cancelAnimationFrame(this.raf);
             this.audioCtx?.close();
             if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') this.mediaRecorder.stop();
-            this.stream?.getTracks().forEach(t => t.stop());
+            // Streams erst im stop-Event des Recorders freigeben (cleanupStreams), sonst wird das Ende abgeschnitten.
             this.state = 'uploading';
         },
         async upload() {
             const type = this.mediaRecorder?.mimeType || 'audio/webm';
-            await this.send(new Blob(this.chunks, { type }), 'aufnahme.' + (type.includes('mp4') ? 'm4a' : 'webm'));
+            await this.send(new Blob(this.chunks, { type }), 'aufnahme.' + (type.includes('mp4') ? 'm4a' : 'webm'), this.stereo);
         },
         async pickFile(event) {
             const file = event.target.files?.[0];
@@ -109,11 +165,12 @@
             this.state = 'uploading';
             await this.send(file, file.name);
         },
-        send(blob, filename) {
+        send(blob, filename, multichannel = false) {
             // XHR statt fetch: nur so gibt es einen Upload-Fortschritt.
             return new Promise((resolve) => {
                 const fd = new FormData();
                 fd.append('audio', blob, filename);
+                if (multichannel) fd.append('multichannel', '1');
                 const xhr = new XMLHttpRequest();
                 xhr.open('POST', this.uploadUrl);
                 xhr.setRequestHeader('X-CSRF-TOKEN', document.querySelector('meta[name=csrf-token]')?.content || '');
@@ -156,6 +213,12 @@
             <div class="text-sm font-medium text-[color:var(--nx-text)]">Neue Aufnahme</div>
             <div class="text-xs text-[color:var(--nx-muted)]">Mikrofon im Browser — oder eine Datei hochladen (m4a, mp3, wav, ogg …).</div>
         </div>
+        <template x-if="canSystemAudio">
+            <label class="inline-flex items-center gap-2 text-sm text-[color:var(--nx-muted)] cursor-pointer" title="Nur Chrome/Edge. Unter macOS meist nur Tab-Audio. Am besten mit Kopfhörer aufnehmen.">
+                <input type="checkbox" x-model="withSystemAudio" @change="toggleSystemAudio()" class="rounded">
+                PC-Sound mit aufnehmen
+            </label>
+        </template>
         <label class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] border border-[color:var(--nx-line-strong)] px-3 text-sm font-medium text-[color:var(--nx-text)] transition-colors hover:bg-[color:var(--nx-hover)]">
             @svg('heroicon-o-arrow-up-tray', 'h-4 w-4')
             Datei hochladen
