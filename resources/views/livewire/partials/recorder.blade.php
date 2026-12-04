@@ -155,7 +155,53 @@
         },
         async upload() {
             const type = this.mediaRecorder?.mimeType || 'audio/webm';
+            if (this.stereo) {
+                // Der Server trennt die Spuren als WAV (PHP-only, kein ffmpeg) — also hier zu 16-kHz-Stereo-WAV wandeln.
+                try {
+                    const wav = await this.toStereoWav(new Blob(this.chunks, { type }));
+                    await this.send(wav, 'aufnahme.wav', true);
+                } catch (e) {
+                    this.error = 'Aufnahme konnte nicht in WAV gewandelt werden: ' + (e.message || e);
+                    this.state = 'idle';
+                    this.chunks = [];
+                }
+                return;
+            }
             await this.send(new Blob(this.chunks, { type }), 'aufnahme.' + (type.includes('mp4') ? 'm4a' : 'webm'), this.stereo);
+        },
+        async toStereoWav(blob) {
+            const rate = 16000;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const ctx = new Ctx();
+            let decoded;
+            try { decoded = await ctx.decodeAudioData(await blob.arrayBuffer()); } finally { ctx.close(); }
+            const frames = Math.ceil(decoded.duration * rate);
+            const off = new OfflineAudioContext(2, frames, rate);
+            const src = off.createBufferSource();
+            src.buffer = decoded;
+            const split = off.createChannelSplitter(Math.max(2, decoded.numberOfChannels));
+            const merge = off.createChannelMerger(2);
+            src.connect(split);
+            // Links = Mikro, rechts = PC-Sound; eine Mono-Quelle landet auf beiden Seiten.
+            split.connect(merge, 0, 0);
+            split.connect(merge, decoded.numberOfChannels > 1 ? 1 : 0, 1);
+            merge.connect(off.destination);
+            src.start();
+            const pcm = await off.startRendering();
+            const l = pcm.getChannelData(0), r = pcm.getChannelData(1);
+            const buf = new ArrayBuffer(44 + frames * 4);
+            const v = new DataView(buf);
+            const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+            str(0, 'RIFF'); v.setUint32(4, 36 + frames * 4, true); str(8, 'WAVE'); str(12, 'fmt ');
+            v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true);
+            v.setUint32(24, rate, true); v.setUint32(28, rate * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true);
+            str(36, 'data'); v.setUint32(40, frames * 4, true);
+            const clip = (x) => Math.max(-1, Math.min(1, x)) * 0x7fff;
+            for (let i = 0; i < frames; i++) {
+                v.setInt16(44 + i * 4, clip(l[i]), true);
+                v.setInt16(46 + i * 4, clip(r[i]), true);
+            }
+            return new Blob([buf], { type: 'audio/wav' });
         },
         async pickFile(event) {
             const file = event.target.files?.[0];
